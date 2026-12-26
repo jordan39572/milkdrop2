@@ -326,7 +326,7 @@ void VjDeckUI::Draw(VjDeckState& state,
             ImGui::Columns(2, "meters_cols", false);
             meter("Kick", audio.kick_env, 1.5f, ImVec4(1.0f, 0.28f, 0.42f, 1.0f));
             meter("Snare", audio.snare_env, 1.5f, ImVec4(1.0f, 0.72f, 0.22f, 1.0f));
-            meter("HiHat", audio.hihat_env, 1.5f, ImVec4(0.35f, 0.95f, 0.88f, 1.0f));
+            meter("Groove", audio.groove_env, 1.5f, ImVec4(0.95f, 0.42f, 0.92f, 1.0f));
             meter("Legacy Bass", audio.bass, 4.0f, ImVec4(0.75f, 0.35f, 1.0f, 1.0f));
             ImGui::NextColumn();
             meter("Drums", audio.stems.drums, 2.5f, ImVec4(1.0f, 0.38f, 0.32f, 1.0f));

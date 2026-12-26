@@ -68,7 +68,8 @@ struct AudioFrame {
     float kick_env = 0.0f;
     float snare_env = 0.0f;
     float hihat_env = 0.0f;
-    float onset = 0.0f;        // Combined percussive onset envelope
+    float groove_env = 0.0f;   // Broadband 5-band SuperFlux musical onset (works on acoustic/piano/syncopated!)
+    float onset = 0.0f;        // Combined percussive + groove onset envelope
     bool beat_triggered = false;
 
     // 4-stem separation levels [0..2+]
@@ -76,7 +77,7 @@ struct AudioFrame {
 
     // Tempo, musical phrasing, buildups & drops
     float bpm = 120.0f;
-    float bpm_confidence = 0.0f;  // [0..1]
+    float bpm_confidence = 0.0f;  // [0..1] Calibrated SNR x phase-coherence confidence
     float beat_phase = 0.0f;      // [0..1) within current beat
     float bar_phase = 0.0f;       // [0..1) within current 4-beat bar
     float beat_pulse = 0.0f;      // Sharp pulse locked to BPM phase
@@ -90,10 +91,20 @@ struct AudioFrame {
     float stereo_pan = 0.0f;      // [-1..+1] Left (-1) to Right (+1)
 };
 
+struct TempoDiagnostics {
+    float max_inst = 0.0f;
+    float bg_median = 0.0f;
+    float bg_mad = 0.0f;
+    float z_score = 0.0f;
+    float phase_coh = 0.0f;
+    float lock_stability = 0.0f;
+};
+
 // Hybrid Dual-Path Musical Brain:
-// - Fast Path (<5 ms): Stereo 48 kHz dual-resolution STFT (1024 + 4096), 6 perceptual bands,
-//   half-wave rectified spectral-flux onset detection, adaptive dynamic-range expansion, BPM/bar lock, drop detection.
-// - Stem Path: Real-time Causal HPSS + Mid/Side vocal isolation (or pluggable ONNX neural backend).
+// - Audio-clocked 100 Hz (10 ms hop) 5-band SuperFlux Onset Novelty Function (immune to render FPS!)
+// - Dual-stream zero-mean Pearson Comb-Filter Tempogram (60-190 BPM, 0.5 BPM bins, scale-adaptive
+//   swing tolerance, beat-occupancy octave disambiguation, temporal lock stability, global phase PLL)
+// - Fast-path dual-resolution STFT (1024 + 4096) + adaptive dynamic-range expander + Causal HPSS stems.
 class BeatAnalyzer {
 public:
     explicit BeatAnalyzer(uint32_t sample_rate = 48000);
@@ -107,16 +118,28 @@ public:
                               float dt_seconds, const ReactivityConfig& config);
 
     const AudioFrame& CurrentFrame() const { return frame_; }
+    const TempoDiagnostics& LastDiagnostics() const { return diag_; }
 
 private:
     static constexpr size_t kFastFftSize = 1024;
     static constexpr size_t kBassFftSize = 4096;
-    static constexpr size_t kOnsetHistoryLen = 256;  // ~4.2 sec @ 60 Hz
 
-    void UpdateSpectralFluxAndOnsets(float dt, const ReactivityConfig& cfg);
-    void UpdateTempoAndDrops(float dt);
+    // Strictly audio-sample-clocked 100 Hz ODF & Tempogram constants
+    static constexpr float kOdfRateHz = 100.0f;
+    static constexpr size_t kOdfHistoryLen = 900;     // 9.0 seconds @ 100 Hz (10-28 full beats!)
+    static constexpr float kMinBpm = 60.0f;
+    static constexpr float kMaxBpm = 190.0f;
+    static constexpr float kBpmStep = 0.5f;
+    static constexpr size_t kNumBpmBins = 261;        // (190 - 60) / 0.5 + 1
+
+    void StepOdfHop();
+    void UpdateTempogramAndPhase();
+    void UpdateSpectralFluxAndOnsets(float dt, float agc_gain, bool has_new_audio, const ReactivityConfig& cfg);
+    void UpdatePhaseOscillatorAndDrops(float dt);
 
     uint32_t sample_rate_ = 48000;
+    size_t odf_hop_samples_ = 480;  // sample_rate_ / 100
+    size_t odf_sample_accum_ = 0;
     uint64_t frame_index_ = 0;
 
     // Rolling 4096-sample stereo history buffer
@@ -130,9 +153,11 @@ private:
     std::vector<float> win_fast_mid_;
     std::vector<float> win_fast_side_;
     std::vector<float> win_bass_mono_;
+    std::vector<float> win_odf_mono_;
 
     RealFFT fft_fast_{kFastFftSize};
     RealFFT fft_bass_{kBassFftSize};
+    RealFFT fft_odf_{kFastFftSize};
 
     std::vector<float> mag_fast_l_;
     std::vector<float> mag_fast_r_;
@@ -142,7 +167,38 @@ private:
     std::vector<float> prev_mag_fast_;
     std::vector<float> prev_mag_bass_;
 
-    // Adaptive baselines & flux tracking
+    // Audio-clocked 100 Hz SuperFlux ODF state
+    std::vector<float> mag_odf_;
+    std::vector<float> prev_mag_odf_;
+    std::array<float, 5> odf_band_mean_{};
+    std::array<float, 5> odf_band_scale_{};
+    std::array<float, kOdfHistoryLen> odf_ring_{};
+    std::array<float, kOdfHistoryLen> odf_low_ring_{};
+    std::array<float, kOdfHistoryLen> odf_high_ring_{};
+    std::array<float, kOdfHistoryLen> odf_rms_ring_{};
+    size_t odf_write_ = 0;
+    size_t odf_filled_ = 0;
+    size_t odf_hops_since_eval_ = 0;
+    float latest_odf_val_ = 0.0f;
+    float odf_running_mean_ = 0.05f;
+    float odf_running_var_ = 0.002f;
+    float odf_agc_rms_ = 0.08f;
+    float groove_cooldown_ = 0.0f;
+
+    // Tempogram belief & phase-lock state
+    std::array<float, kNumBpmBins> tempo_belief_{};
+    bool tempo_initialized_ = false;
+    float bpm_estimate_ = 120.0f;
+    float raw_bpm_confidence_ = 0.0f;
+    float target_beat_phase_ = 0.0f;
+    float phase_coherence_ = 0.0f;
+    float phase_target_age_sec_ = 0.0f;
+    bool have_phase_target_ = false;
+    float silence_sec_ = 0.0f;
+    float tempo_lock_stability_ = 0.0f;
+    TempoDiagnostics diag_{};
+
+    // Adaptive baselines & per-frame flux tracking
     std::array<float, 6> band_avg_{};
     std::array<float, 3> legacy_long_avg_{0.25f, 0.25f, 0.25f};
     std::array<float, 3> legacy_att_{1.0f, 1.0f, 1.0f};
@@ -157,12 +213,7 @@ private:
     float hat_cooldown_ = 0.0f;
     float agc_rms_ = 0.15f;
 
-    // BPM / bar / drop state
-    std::array<float, kOnsetHistoryLen> onset_hist_{};
-    std::array<float, kOnsetHistoryLen> dt_hist_{};
-    size_t onset_write_ = 0;
-    float bpm_estimate_ = 120.0f;
-    float bpm_recalc_timer_ = 0.0f;
+    // Beat/bar phase & drop detector state
     float beat_phase_ = 0.0f;
     int beat_in_bar_ = 0;
     float energy_short_ = 0.0f;

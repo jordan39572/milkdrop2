@@ -112,6 +112,13 @@ FetchContent_Declare(
     GIT_TAG        21866938dc8288aec83f31bb02e655a0d3847cd7
 )
 
+# 9. dr_libs (single-header public-domain WAV/MP3/FLAC decoders for BPM benchmark & audio playback)
+FetchContent_Declare(
+    dr_libs
+    GIT_REPOSITORY https://github.com/mackron/dr_libs.git
+    GIT_TAG        dfbebc36e7a17a0f9511798c1bd77d96f0e74413
+)
+
 # Make Vulkan-Headers available BEFORE volk so volk discovers TARGET Vulkan-Headers
 FetchContent_MakeAvailable(vulkan_headers)
 FetchContent_MakeAvailable(volk glm SDL3 glslang projectm_eval)
@@ -124,6 +131,11 @@ endif()
 FetchContent_GetProperties(stb)
 if(NOT stb_POPULATED)
     FetchContent_Populate(stb)
+endif()
+
+FetchContent_GetProperties(dr_libs)
+if(NOT dr_libs_POPULATED)
+    FetchContent_Populate(dr_libs)
 endif()
 
 # Build Dear ImGui static library with SDL3 + Vulkan (volk) backends
@@ -268,7 +280,7 @@ target_link_libraries(md_tests PRIVATE
     md_renderer
 )
 md_apply_warnings(md_tests)
-add_test(NAME phase1_tests COMMAND md_tests)
+add_test(NAME phase1_tests COMMAND md_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(md_phase2_tests
     tests/phase2_tests.cpp
@@ -280,4 +292,17 @@ target_link_libraries(md_phase2_tests PRIVATE
     md_audio
 )
 md_apply_warnings(md_phase2_tests)
-add_test(NAME phase2_tests COMMAND md_phase2_tests)
+add_test(NAME phase2_tests COMMAND md_phase2_tests WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(md_bpm_bench
+    tests/bpm_benchmark.cpp
+)
+target_include_directories(md_bpm_bench PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${dr_libs_SOURCE_DIR}
+)
+target_link_libraries(md_bpm_bench PRIVATE
+    md_audio
+)
+md_apply_warnings(md_bpm_bench)
+add_test(NAME bpm_benchmark COMMAND md_bpm_bench WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

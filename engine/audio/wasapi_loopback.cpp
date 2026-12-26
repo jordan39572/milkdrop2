@@ -218,6 +218,15 @@ void WasapiLoopbackSource::CaptureThreadMain() {
         const bool is_pcm = IsPcmFormat(mix_fmt);
         const uint16_t bits = mix_fmt->wBitsPerSample;
 
+        // Stateful fractional resampler state (zero boundary clicks/drift when device is 44.1 / 96 kHz)
+        double resamp_phase = 0.0;
+        float prev_src_l = 0.0f;
+        float prev_src_r = 0.0f;
+        bool have_prev_src = false;
+
+        auto last_packet_time = std::chrono::steady_clock::now();
+        auto last_idle_push = last_packet_time;
+
         bool device_lost = false;
         while (!stop_requested_.load(std::memory_order_acquire) && !device_lost) {
             UINT32 packet_len = 0;
@@ -229,12 +238,28 @@ void WasapiLoopbackSource::CaptureThreadMain() {
             if (FAILED(hr)) break;
 
             if (packet_len == 0) {
-                // Inject quiet silence frames on idle output so trails decay smoothly
-                constexpr size_t kIdleFrames = 240;  // 5 ms @ 48 kHz
-                tmp_l.assign(kIdleFrames, 0.0f);
-                tmp_r.assign(kIdleFrames, 0.0f);
-                ring_.Push(tmp_l.data(), tmp_r.data(), kIdleFrames);
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                // CRITICAL: WASAPI shared-mode delivers packets every ~10 ms.
+                // NEVER inject silence between normal 10 ms packets — only push silence when the
+                // Windows render stream has genuinely gone idle (> 60 ms with no audio packets)!
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                const auto now = std::chrono::steady_clock::now();
+                const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_packet_time).count();
+                if (idle_ms > 60) {
+                    const double push_dt = std::chrono::duration<double>(now - last_idle_push).count();
+                    const size_t idle_frames = std::clamp<size_t>(
+                        static_cast<size_t>(std::round(push_dt * static_cast<double>(target_sample_rate_))),
+                        0, 2048);
+                    if (idle_frames > 0) {
+                        tmp_l.assign(idle_frames, 0.0f);
+                        tmp_r.assign(idle_frames, 0.0f);
+                        ring_.Push(tmp_l.data(), tmp_r.data(), idle_frames);
+                        last_idle_push = now;
+                    }
+                    have_prev_src = false;
+                    resamp_phase = 0.0;
+                } else {
+                    last_idle_push = now;
+                }
                 continue;
             }
 
@@ -251,6 +276,9 @@ void WasapiLoopbackSource::CaptureThreadMain() {
                     device_lost = true;
                     break;
                 }
+
+                last_packet_time = std::chrono::steady_clock::now();
+                last_idle_push = last_packet_time;
 
                 tmp_l.resize(frames_avail);
                 tmp_r.resize(frames_avail);
@@ -291,24 +319,37 @@ void WasapiLoopbackSource::CaptureThreadMain() {
 
                 capture_client->ReleaseBuffer(frames_avail);
 
-                if (src_rate == target_sample_rate_ || frames_avail < 2) {
-                    ring_.Push(tmp_l.data(), tmp_r.data(), frames_avail);
-                } else {
-                    // Linear resample to target_sample_rate_ (48 kHz)
-                    const double ratio = static_cast<double>(src_rate) / static_cast<double>(target_sample_rate_);
-                    const size_t out_count = std::max<size_t>(
-                        1, static_cast<size_t>(std::round(static_cast<double>(frames_avail) / ratio)));
-                    resamp_l.resize(out_count);
-                    resamp_r.resize(out_count);
-                    for (size_t o = 0; o < out_count; ++o) {
-                        const double src_pos = static_cast<double>(o) * ratio;
-                        const size_t i0 = std::min<size_t>(static_cast<size_t>(src_pos), frames_avail - 1);
-                        const size_t i1 = std::min<size_t>(i0 + 1, frames_avail - 1);
-                        const float frac = static_cast<float>(src_pos - static_cast<double>(i0));
-                        resamp_l[o] = tmp_l[i0] + (tmp_l[i1] - tmp_l[i0]) * frac;
-                        resamp_r[o] = tmp_r[i0] + (tmp_r[i1] - tmp_r[i0]) * frac;
+                if (frames_avail > 0) {
+                    if (src_rate == target_sample_rate_) {
+                        ring_.Push(tmp_l.data(), tmp_r.data(), frames_avail);
+                    } else {
+                        // Continuous phase-coherent linear resampler to target_sample_rate_ (48 kHz)
+                        const double step = static_cast<double>(src_rate) / static_cast<double>(target_sample_rate_);
+                        resamp_l.clear();
+                        resamp_r.clear();
+                        if (!have_prev_src) {
+                            prev_src_l = tmp_l[0];
+                            prev_src_r = tmp_r[0];
+                            have_prev_src = true;
+                        }
+                        while (resamp_phase < static_cast<double>(frames_avail)) {
+                            const int idx = static_cast<int>(std::floor(resamp_phase));
+                            const float frac = static_cast<float>(resamp_phase - static_cast<double>(idx));
+                            const float l0 = (idx <= 0) ? prev_src_l : tmp_l[static_cast<size_t>(idx - 1)];
+                            const float r0 = (idx <= 0) ? prev_src_r : tmp_r[static_cast<size_t>(idx - 1)];
+                            const float l1 = tmp_l[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(frames_avail) - 1))];
+                            const float r1 = tmp_r[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(frames_avail) - 1))];
+                            resamp_l.push_back(l0 + (l1 - l0) * frac);
+                            resamp_r.push_back(r0 + (r1 - r0) * frac);
+                            resamp_phase += step;
+                        }
+                        resamp_phase -= static_cast<double>(frames_avail);
+                        prev_src_l = tmp_l[frames_avail - 1];
+                        prev_src_r = tmp_r[frames_avail - 1];
+                        if (!resamp_l.empty()) {
+                            ring_.Push(resamp_l.data(), resamp_r.data(), resamp_l.size());
+                        }
                     }
-                    ring_.Push(resamp_l.data(), resamp_r.data(), out_count);
                 }
 
                 hr = capture_client->GetNextPacketSize(&packet_len);
