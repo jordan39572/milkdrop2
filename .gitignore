@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.exp
+*.lib
+!src/vis_milk2/*.lib
+
+# Shader & runtime caches
+shader_cache/
+imgui.ini
+user_presets/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
